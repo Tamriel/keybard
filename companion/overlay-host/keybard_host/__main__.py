@@ -88,6 +88,15 @@ def overlay_flags(platform=None):
     return flags
 
 
+def set_surface_visibility(surface, visible, platform=None):
+    """Linux compositors may reposition a window when it is unmapped and shown again."""
+    if (platform or sys.platform).startswith('linux'):
+        surface.setWindowOpacity(1.0 if visible else 0.0)
+        surface.setVisible(True)
+    else:
+        surface.setVisible(visible)
+
+
 class Surface(QWebEngineView):
     geometry_changed = Signal()
 
@@ -333,7 +342,7 @@ class OverlayControls(QWidget):
         slower update path where the screen kept showing stale frames (a key stuck lit until
         the overlay was moved)."""
         self.collapsed = value
-        if apply: self.surface.setVisible(not value)
+        if apply: set_surface_visibility(self.surface, not value)
         self.resizer.setEnabled(not value)
         label = 'Expand overlay' if value else 'Collapse overlay'
         self.collapser.setIcon(overlay_control_icon('expand' if value else 'collapse'))
@@ -367,7 +376,7 @@ class OverlayControls(QWidget):
         each window on its own when displays change (a monitor waking or reconnecting), so the
         small controls window could land elsewhere while the overlay stayed put, and only a move
         of the overlay (Place at bottom) brought them back. Collapsed, the controls lead instead."""
-        if self.collapsed or self.pos() == self.anchor(): return False
+        if self.collapsed or not self.isVisible() or self.pos() == self.anchor(): return False
         self.reposition()
         return True
 
@@ -1004,7 +1013,9 @@ class Host(QObject):
             self.size_surface()
         elif op == 'show':
             if value['value']: self.controls.set_collapsed(False)
-            self.state.visible = value['value']; self.surface.setVisible(value['value']); self.show_action.setChecked(value['value']); self.controls.setVisible(value['value'])
+            self.state.visible = value['value']
+            set_surface_visibility(self.surface, value['value'] and not self.controls.collapsed)
+            self.show_action.setChecked(value['value']); self.controls.setVisible(value['value'])
             for board in self.boards.values(): self.track_pointing(board); self.track_polling(board)
         elif op == 'place': self.place()
         elif op == 'quit': QTimer.singleShot(300, self.app.quit)
