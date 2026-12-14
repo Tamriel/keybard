@@ -11,9 +11,10 @@ from .control_socket import control_socket_path
 
 
 class ControlServer(QObject):
-    def __init__(self, callback, parent=None):
+    def __init__(self, callback, parent=None, commands=None):
         super().__init__(parent)
         self.callback = callback
+        self.commands = dict(commands or {})
         self.error = None
         self._socket = None
         self._notifier = None
@@ -48,7 +49,7 @@ class ControlServer(QObject):
             self._notifier = QSocketNotifier(self._socket.fileno(), QSocketNotifier.Type.Read, self)
             self._notifier.activated.connect(self._receive)
         except (OSError, RuntimeError) as error:
-            self.error = f'Could not enable the Linux toggle command: {error}'
+            self.error = f'Could not enable the Linux shortcut commands: {error}'
             self.close()
 
     def _receive(self, *_):
@@ -58,6 +59,10 @@ class ControlServer(QObject):
             return
         if message == b'toggle':
             self.callback()
+        else:
+            action = self.commands.get(message)
+            if action is not None:
+                action()
 
     def close(self):
         if self._notifier is not None:

@@ -154,7 +154,13 @@ def make_server(state, assets, dispatch, port=0, remote_origins=REMOTE_ORIGINS, 
                 try: revision = int(query.get('layout', ['-1'])[0])
                 except ValueError: return self.reply({'error': 'Invalid layout revision'}, 400)
                 # A page drawing the overlay (?hostOverlay) shows the layer and held keys: read them fast.
-                if query.get('overlay') == ['1']: state.polled_at = time.monotonic()
+                if query.get('overlay') == ['1']:
+                    state.polled_at = time.monotonic()
+                    if revision != state.layout_revision:
+                        # The page lacks the current board (its first poll, before its native
+                        # listener was ready): have the Host re-send the whole state natively
+                        # shortly after this answer, so it lands last on a listening page.
+                        dispatch({'op': 'republish'})
                 state.read_at = time.monotonic()
                 return self.reply(state.snapshot(revision))
             if path.path == '/api/host/layout':

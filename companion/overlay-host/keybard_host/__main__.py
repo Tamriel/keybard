@@ -30,7 +30,7 @@ if sys.platform == 'win32':
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QObject, QStandardPaths, QLockFile, QSize, QPoint, QPointF, QRectF
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget, QToolButton, QHBoxLayout
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget, QToolButton, QHBoxLayout, QVBoxLayout
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings, QWebEngineScript
 from .device.protocol import candidates, hid_backend
@@ -159,6 +159,70 @@ class Surface(QWebEngineView):
             visible = self.isVisible()
             self.setWindowFlag(Qt.WindowTransparentForInput, True)
             if visible: self.show()
+
+
+def watch_renderer(view):
+    """The same watch as Surface.renderer_gone for a view owned by an overlay window: a
+    renderer that crashed or was killed leaves the overlay empty for good, so load it again,
+    at once the first time, then after a pause if it keeps dying (more than 3 in a minute)."""
+    losses = []
+
+    def gone(status, code):
+        if status == QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus: return
+        now = time.monotonic()
+        losses[:] = [t for t in losses if now - t < 60] + [now]
+        delay = 0 if len(losses) <= 3 else 30000
+        log(f'overlay renderer ended ({getattr(status, "name", status)}, exit code {code}); reloading the overlay'
+            + (f' in {delay // 1000} s' if delay else ''))
+        QTimer.singleShot(delay, view.reload)
+
+    return gone
+
+
+class OverlayWindow(QWidget):
+    """A normal window showing the overlay: for tiling desktops like Sway, where the always-on-top
+    surface floats above every workspace instead of living in one. Each --new-window call opens one
+    more; closing one ends just that window and the Host keeps running in the tray."""
+
+    closed = Signal()
+
+    def __init__(self, port):
+        super().__init__(None)
+        # Its own title, so window rules can tell it from the floating surface.
+        self.setWindowTitle('Keybard · Overlay Window')
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.view = QWebEngineView(self)
+        self.view.host_port = port
+        self.view.setAttribute(Qt.WA_TranslucentBackground)
+        self.view.setStyleSheet('background:transparent')
+        page = LocalPage(self.view)
+        self.view.setPage(page)
+        page.renderProcessTerminated.connect(watch_renderer(self.view))
+        page.setBackgroundColor(QColor(Qt.transparent))
+        native = QWebEngineScript()
+        native.setName('keybard-native-state')
+        native.setInjectionPoint(QWebEngineScript.DocumentCreation)
+        native.setWorldId(QWebEngineScript.MainWorld)
+        native.setRunsOnSubFrames(False)
+        native.setSourceCode('window.__keybardNativeState = true;')
+        page.scripts().insert(native)
+        page.settings().setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, True)
+        layout.addWidget(self.view)
+        self.resize(1050, 330)
+        self.view.setUrl(QUrl(f'http://127.0.0.1:{port}/?hostOverlay=1'))
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        self.closed.emit()
+
+
+def overlay_pages(host):
+    """Every page showing the overlay: the always-on-top surface, then each overlay window."""
+    yield host.surface.page()
+    for window in getattr(host, 'windows', ()):
+        yield window.view.page()
 
 
 def overlay_control_icon(kind):
@@ -385,7 +449,7 @@ class Host(QObject):
     # Site rules: the address bar was read (on its own thread); decide the app again at once.
     site_read = Signal()
 
-    def __init__(self, app, assets, state, port, remote_origins=(), paranoid=False, page=None, log_app_rules=False, only_boards=None):
+    def __init__(self, app, assets, state, port, remote_origins=(), paranoid=False, page=None, log_app_rules=False, only_boards=None, no_tray=False):
         super().__init__()
         # Testing: the serial numbers of the only boards to use (--only-board); None: every board.
         self.only_boards = frozenset(only_boards) if only_boards else None
@@ -394,6 +458,8 @@ class Host(QObject):
         self.devices = {}
         # Every connected Svalboard, by id, each with its own reader (see boards.py).
         self.boards = {}
+        # Normal windows showing the overlay (--new-window), each closed on its own.
+        self.windows = []
         self.board_order = 0
         self.retiring = []      # readers told to stop, kept until their thread ends
         self.paused = None      # Disconnect: the ids present then; None while connecting
@@ -452,6 +518,7 @@ class Host(QObject):
         self.show_action = QAction('Show overlay', menu, checkable=True, checked=True)
         self.show_action.triggered.connect(lambda value: self.command(dict(op='show', value=value)))
         menu.addAction(self.show_action)
+        menu.addAction('New overlay window', self.open_window)
         menu.addSeparator()
         self.add_settings(menu)
         menu.addAction(self.controls.capitals); menu.addAction(self.controls.adaptive)
@@ -461,10 +528,16 @@ class Host(QObject):
         menu.addAction('Quit Keybard Overlay', app.quit)
         self.tray.setContextMenu(menu); info = build_info(); self.tray.setToolTip(build_label(info))
         self.tray.activated.connect(lambda reason: self.open_controls() if reason == QSystemTrayIcon.DoubleClick else None)
-        self.tray.show()
-        self.control = ControlServer(self.toggle_overlay, self)
+        if no_tray:
+            overlay_menu = self.controls.more.menu()
+            overlay_menu.addSeparator()
+            overlay_menu.addAction('Quit Keybard Overlay', app.quit)
+        else:
+            self.tray.show()
+        self.control = ControlServer(self.toggle_overlay, self, commands={b'new-window': self.open_window})
         if self.control.error:
-            self.tray.showMessage('Keybard Overlay', self.control.error)
+            log(self.control.error)
+            if not no_tray: self.tray.showMessage('Keybard Overlay', self.control.error)
         # Firmware that reports Shift and Caps Lock (GET_INFO second feature byte,
         # bit 2) is used alone; older firmware falls back to the computer's state.
         self.modifier_reader = ModifierReader()
@@ -539,13 +612,22 @@ class Host(QObject):
         encoded = json.dumps(snapshot, separators=(',', ':'))
         if encoded == self.published_state:
             if time.monotonic() - self.last_publish < .25: return
-            script = "window.dispatchEvent(new Event('keybard-host-heartbeat'))"
+            script = window_script = "window.dispatchEvent(new Event('keybard-host-heartbeat'))"
         else:
             self.published_state = encoded
             self.published_layout = snapshot['layoutRevision']
             script = "window.dispatchEvent(new CustomEvent('keybard-host-state',{detail:" + encoded + "}))"
+            # Overlay windows show their content regardless of "Show overlay": that switch hides
+            # only the floating surface (hidden natively anyway), never the windows.
+            if getattr(self, 'windows', ()) and not snapshot.get('visible', True):
+                shown = json.dumps(dict(snapshot, visible=True), separators=(',', ':'))
+                window_script = "window.dispatchEvent(new CustomEvent('keybard-host-state',{detail:" + shown + "}))"
+            else:
+                window_script = script
         self.last_publish = time.monotonic()
         self.surface.page().runJavaScript(script)
+        for window in getattr(self, 'windows', ()):
+            window.view.page().runJavaScript(window_script)
 
     def update_icon(self):
         light = taskbar_is_light()
@@ -1026,6 +1108,12 @@ class Host(QObject):
         elif op == 'connect': self.auto_connect = True; self.connect(value['id'])
         elif op == 'disconnect':
             self.disconnect()
+        elif op == 'republish':
+            # An overlay page asked for a layout it lacks (its first poll, before its native
+            # listener was ready): send every native page the whole state again once its HTTP
+            # answer has landed (localhost: far inside this delay), so the native state wins
+            # over the polled one. No board re-read, unlike reload/refresh.
+            QTimer.singleShot(350, self.republish_now)
         elif op in ('reload', 'refresh'):
             # The overlay page gets the whole layout with the next state, even if no board answers.
             self.published_layout = -1
@@ -1041,8 +1129,38 @@ class Host(QObject):
             self.follow()
         self.publish_state()
 
+    def republish_now(self):
+        self.published_layout = -1
+        self.published_state = None
+        self.publish_state()
+
     def toggle_overlay(self):
         self.command(dict(op='show', value=not self.state.visible))
+
+    def open_window(self):
+        """A --new-window call (or the tray menu): one more normal window showing the overlay.
+        Every call opens another one; every window gets the same state as the surface."""
+        window = OverlayWindow(self.server.server_port)
+        window.view.loadFinished.connect(lambda ok, w=window: self.window_loaded(w, ok))
+        window.closed.connect(lambda w=window: self.close_window(w))
+        self.windows.append(window)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        return window
+
+    def close_window(self, window):
+        """An overlay window was closed: forget it. The Host keeps running in the tray."""
+        if window in self.windows:
+            self.windows.remove(window)
+        window.deleteLater()
+
+    def window_loaded(self, window, ok):
+        if window not in getattr(self, 'windows', ()): return
+        self.published_layout = -1
+        self.published_state = None
+        if ok: self.publish_state()
+        else: log('overlay window page did not load')
 
     def track_pointing(self, board):
         """Read a board's pointing motion: often while the overlay draws it (the shown board, and
@@ -1056,9 +1174,12 @@ class Host(QObject):
         board.worker.set_pointing_tracking(has_module and drawn and candidate, watch=has_module and self.following())
 
     def surface_shown(self):
-        """Whether the overlay is on screen: shown, and not collapsed to its controls."""
+        """Whether the overlay is on screen: the surface shown and not collapsed to its
+        controls, or any overlay window open."""
         controls = getattr(self, 'controls', None)
-        return self.state.visible and not (controls is not None and controls.collapsed)
+        if self.state.visible and not (controls is not None and controls.collapsed):
+            return True
+        return any(w.isVisible() for w in getattr(self, 'windows', ()))
 
     def following(self):
         """Whether the board in use picks the board on show: several boards, none pinned."""
@@ -1130,8 +1251,10 @@ class Host(QObject):
         now = time.monotonic()
         if now - self.pointing_sent < .015: return
         self.pointing_sent, self.pointing_pending = now, None
-        if self.state.visible and (config['showPointing'] or config['pointingPills']):
-            self.surface.page().runJavaScript("window.dispatchEvent(new CustomEvent('keybard-host-pointing',{detail:" + json.dumps(pending, separators=(',', ':')) + "}))")
+        if self.surface_shown() and (config['showPointing'] or config['pointingPills']):
+            script = "window.dispatchEvent(new CustomEvent('keybard-host-pointing',{detail:" + json.dumps(pending, separators=(',', ':')) + "}))"
+            for page in overlay_pages(self):
+                page.runJavaScript(script)
 
     def start_demo_pointing(self, velocity=False):
         """--demo-pointing: an illustration board with a left touchpad and a right trackball, rolling, sniper on.
@@ -1172,7 +1295,9 @@ class Host(QObject):
         workers = [b.worker for b in self.boards.values() if b.worker is not None] + self.retiring
         for worker in workers: worker.stop()
         for worker in workers: worker.wait(5000)
-        self.server.shutdown(); self.server.server_close(); self.controls.close(); self.surface.close(); self.tray.hide()
+        self.server.shutdown(); self.server.server_close()
+        for window in list(self.windows): window.close()
+        self.controls.close(); self.surface.close(); self.tray.hide()
 
 
 LINUX_PROBLEMS = {
@@ -1245,6 +1370,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=5178)
     parser.add_argument('--no-open', action='store_true')
+    parser.add_argument('--no-tray', action='store_true', help='run without a system tray icon')
+    parser.add_argument('--start-hidden', action='store_true', help='start with the overlay hidden in the tray; open windows with --new-window')
     parser.add_argument('--assets', type=Path, default=Path(__file__).resolve().parent.parent / 'web')
     parser.add_argument('--settings', type=Path)
     parser.add_argument('--allow-origin', action='append', default=[], help='extra hosted Keybard origin allowed to use the host API (testing)')
@@ -1315,8 +1442,9 @@ def main():
     state = HostState(args.settings or folder / 'preferences.json')
     set_log_file(folder / 'overlay.log')
     log(f'Keybard Overlay started: {build_label(build_info())}')
-    host = Host(app, args.assets, state, args.port, args.allow_origin, args.paranoid, page, log_app_rules=args.log_app_rules, only_boards=args.only_board)
+    host = Host(app, args.assets, state, args.port, args.allow_origin, args.paranoid, page, log_app_rules=args.log_app_rules, only_boards=args.only_board, no_tray=args.no_tray)
     host.keybard_url = args.keybard_url
+    if args.start_hidden: host.command(dict(op='show', value=False))
     if args.show_pointing: state.config['showPointing'] = True
     if args.demo_pointing or args.demo_velocity: host.start_demo_pointing(velocity=args.demo_velocity)
     if not args.no_open: host.open_controls()

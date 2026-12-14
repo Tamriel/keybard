@@ -66,6 +66,14 @@ bindsym --release Ctrl+Shift+F12 exec --no-startup-id "/path/to/KeybardOverlay/k
 
 For a source checkout, use `python3 /path/to/keybard/companion/overlay-host/toggle.py` instead. Reload Sway's configuration after adding the binding. Either command can be assigned in another Linux desktop's global-shortcut settings. Remove the Sway binding with `unbindsym --release Ctrl+Shift+F12`; Keybard Overlay itself never edits the compositor config.
 
+On tiling desktops like Sway, where the always-on-top overlay floats above every workspace instead of living in one, `--new-window` opens the overlay as a normal window instead, on the current workspace, with the desktop's own title bar and close button. Every call opens one more window; closing one ends just that window. To start with only the tray icon and open windows on demand:
+
+```text
+bindsym --release Ctrl+Shift+F11 exec --no-startup-id "/path/to/KeybardOverlay/keybard-overlay" --new-window
+```
+
+Start the host itself with `--start-hidden` (from a source checkout: `bash start-linux.sh --start-hidden --no-open`), and it stays in the tray until the shortcut opens a window. The tray menu's **New overlay window** does the same by mouse.
+
 macOS: see [macOS](#macos) below.
 
 ### Linux setup

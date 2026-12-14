@@ -13,7 +13,7 @@ SOCKET_NAME = 'control.sock'
 
 def control_socket_path():
     if sys.platform != 'linux':
-        raise RuntimeError('The overlay toggle command is currently supported on Linux')
+        raise RuntimeError('The overlay shortcut commands are currently supported on Linux')
     runtime = os.environ.get('XDG_RUNTIME_DIR')
     if runtime:
         runtime_path = Path(runtime)
@@ -29,7 +29,16 @@ def control_socket_path():
     return runtime_path / SOCKET_DIRECTORY / SOCKET_NAME
 
 
-def send_toggle():
+def send_command(message):
     path = control_socket_path()
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
-        channel.sendto(b'toggle', str(path))
+        channel.sendto(message, str(path))
+
+
+def send_toggle():
+    send_command(b'toggle')
+
+
+def send_new_window():
+    """Ask a running overlay to open one more overlay window as a normal window."""
+    send_command(b'new-window')
